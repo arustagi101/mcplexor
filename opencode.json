@@ -1,0 +1,13 @@
+{
+  "mcp": {
+    "servers": {
+      "mcplexor": {
+        "type": "local",
+        "command": [
+          "mcplexor",
+          "serve"
+        ]
+      }
+    }
+  }
+}

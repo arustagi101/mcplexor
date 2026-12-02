@@ -246,13 +246,15 @@ func marshalToolResults(results []map[string]any) (*mcp.CallToolResult, any, err
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to marshal search results: %w", err)
 	}
+	// structuredContent must be a JSON object per the MCP spec; strict clients
+	// (e.g. the TypeScript SDK) reject a bare array, so wrap the results.
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{
 			&mcp.TextContent{
 				Text: string(resultJSON),
 			},
 		},
-	}, results, nil
+	}, map[string]any{"tools": results}, nil
 }
 
 // localSearchTools performs tokenized keyword search across server names, server descriptions,

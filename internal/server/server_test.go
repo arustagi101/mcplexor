@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -127,5 +129,55 @@ func TestIsLoopbackAddr(t *testing.T) {
 		if got := IsLoopbackAddr(addr); got != want {
 			t.Errorf("IsLoopbackAddr(%q) = %v, want %v", addr, got, want)
 		}
+	}
+}
+
+func TestFindResultStructuredContentIsObject(t *testing.T) {
+	ctx := context.Background()
+
+	srv := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "0.0.1"}, nil)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "find",
+		InputSchema: map[string]any{"type": "object"},
+	}, func(ctx context.Context, req *mcp.CallToolRequest, args FindArgs) (*mcp.CallToolResult, any, error) {
+		return marshalToolResults([]map[string]any{
+			toolToResultMap(mcpserver.NamespacedTool{
+				ServerName:     "linear",
+				NamespacedName: "linear/list_issues",
+				Tool:           &mcp.Tool{Name: "list_issues", Description: "List issues"},
+			}),
+		})
+	})
+
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := srv.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer serverSession.Close()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "client", Version: "0.0.1"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer session.Close()
+
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "find", Arguments: map[string]any{"query": "linear issues"}})
+	if err != nil {
+		t.Fatalf("call tool: %v", err)
+	}
+
+	raw, err := json.Marshal(res.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal structured content: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatalf("structuredContent must be a JSON object, got %s", raw)
+	}
+	tools, ok := obj["tools"].([]any)
+	if !ok || len(tools) != 1 {
+		t.Fatalf("expected tools array with 1 entry, got %s", raw)
 	}
 }
