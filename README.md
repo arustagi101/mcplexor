@@ -1,12 +1,12 @@
 # MCPlexor
 
-**An open-source, local-first multiplexer for MCP servers.**
+**The Intelligent Multiplexer for MCP Servers.**
 
-MCPlexor sits between your AI agent (Claude, Cursor, Augment Code, etc.) and your MCP servers (Linear, Notion, Playwright, GitHub, etc.). Instead of dumping every tool definition into your agent's context window on every turn, MCPlexor exposes tools dynamically on demand.
+MCPlexor is a local-first, open-source MCP proxy that eliminates tool-definition bloat in your AI agent's context window. Instead of loading every tool schema from every MCP server upfront, MCPlexor dynamically discovers and loads only the tools your agent needs on demand.
 
-## Why MCPlexor?
+## Why MCPlexor
 
-Connecting several MCP servers can burn **~40k tokens** on tool schemas before your agent even reads the first prompt:
+Connecting multiple MCP servers to an agent dumps **~40k tokens** of tool definitions into every request before the agent even reads your prompt:
 
 | MCP Server | Tools | Tokens |
 |------------|-------|--------|
@@ -14,11 +14,11 @@ Connecting several MCP servers can burn **~40k tokens** on tool schemas before y
 | Linear | 33 | ~8k |
 | Playwright | 22 | ~5k |
 
-Most runs only use 1–2 tools. MCPlexor replaces all of those upfront definitions with two lightweight tools (`find` and `execute`), bringing overhead down to **~500 tokens** — a **95%+ reduction**.
+Most runs only use 1–2 tools. MCPlexor replaces all of those upfront definitions with ~500 tokens of overhead — a **95%+ reduction** in context usage (similar to Anthropic's [Advanced Tool Use](https://www.anthropic.com/engineering/advanced-tool-use) pattern, running locally for any MCP client).
 
 ## High-Level Design
 
-MCPlexor runs locally as a single MCP server (`stdio` or `HTTP`) in front of all your upstream MCP servers.
+MCPlexor runs locally as a single MCP server (`stdio` or `HTTP`) in front of all your upstream MCP servers. Instead of exposing dozens of upstream tools directly, it exposes only two tools: **`find`** and **`execute`**.
 
 ```text
   AI Agent (Claude, Cursor, etc.)
@@ -35,14 +35,15 @@ MCPlexor runs locally as a single MCP server (`stdio` or `HTTP`) in front of all
 ```
 
 **Request flow:**
-1. **Index**: On startup, MCPlexor connects to your enabled servers from `~/.mcplexor/config.json` and indexes their tools under `server/tool` namespaces.
-2. **Discover (`find`)**: The agent describes what it needs. MCPlexor matches relevant tools using local keyword search (default, zero dependencies) or an optional local [Ollama](https://ollama.com/) model, returning only the matching tool schemas.
-3. **Proxy (`execute`)**: The agent calls `execute` with the namespaced tool name (`server/tool`) and arguments, and MCPlexor forwards the request to the upstream server.
+1. **Index**: On startup, MCPlexor connects to your enabled servers in `~/.mcplexor/config.json` and indexes their tools under `server/tool` namespaces.
+2. **Discover (`find`)**: The agent describes what it wants to do. MCPlexor matches relevant tools using zero-config local keyword search (default) or an optional local [Ollama](https://ollama.com/) model, and returns only those tool schemas.
+3. **Proxy (`execute`)**: The agent calls `execute` with the namespaced tool name (`server/tool`) and arguments, and MCPlexor forwards the call to the upstream server.
 
-**Other built-in capabilities:**
-- **Interactive TUI & CLI**: Manage servers, inspect token counts, and configure search models with `mcplexor` (TUI) or `mcplexor mcp ...` (CLI).
-- **OAuth 2.1 + PKCE**: Dynamic Client Registration for remote HTTP MCP servers with OS keychain token storage (macOS Keychain, Windows Credential Manager, Linux keyring).
-- **Cross-Platform**: Runs on macOS, Linux, and Windows.
+**Key capabilities:**
+- **Protocol Multiplexing**: Combine multiple `stdio` and `HTTP` MCP servers behind one connection.
+- **Local-First Search**: Works out of the box with keyword search, or add local semantic routing via Ollama.
+- **OAuth 2.1 + PKCE**: Built-in Dynamic Client Registration and OAuth flow for remote HTTP MCP servers, with tokens stored in your OS keychain (macOS Keychain / Windows Credential Manager / Linux keyring).
+- **TUI & CLI**: Manage servers, inspect token usage, and configure search settings from an interactive TUI or scriptable CLI.
 
 ## Quick Start
 
@@ -58,13 +59,7 @@ curl -fsSL https://raw.githubusercontent.com/arustagi101/mcplexor/main/install.s
 go install -tags=mcp_go_client_oauth github.com/arustagi101/mcplexor@latest
 ```
 
-**Pre-built binaries / source:**
-Download from [GitHub Releases](https://github.com/arustagi101/mcplexor/releases), or build locally:
-```bash
-git clone https://github.com/arustagi101/mcplexor.git
-cd mcplexor
-make build
-```
+Or download a binary from [GitHub Releases](https://github.com/arustagi101/mcplexor/releases), or build from source (`git clone https://github.com/arustagi101/mcplexor.git && cd mcplexor && make build`).
 
 ### 2. Add MCP Servers
 
@@ -73,7 +68,7 @@ Launch the interactive TUI:
 mcplexor
 ```
 
-Or add servers via CLI (descriptions must be at least 80 characters so tool discovery has enough context):
+Or add servers via the CLI (descriptions must be at least 80 characters so tool discovery has rich context):
 ```bash
 # Linear (HTTP)
 mcplexor mcp add linear -d "Official Linear integration for issue tracking, project management, and sprint planning" -t http https://mcp.linear.app/mcp
@@ -85,9 +80,14 @@ mcplexor mcp add notion -d "Notion workspace integration for searching, reading,
 mcplexor mcp add playwright -d "Browser automation and end-to-end testing for navigating pages, clicking elements, and taking screenshots" -- npx -y @playwright/mcp
 ```
 
+Servers are saved to `~/.mcplexor/config.json` (see [config.sample.json](config.sample.json)).
+
 ### 3. Connect Your Client
 
-Configure your AI client to run `mcplexor serve` over stdio (your client starts it automatically):
+**Claude Code:**
+```bash
+claude mcp add mcplexor -- mcplexor serve
+```
 
 **Claude Desktop** (`claude_desktop_config.json`):
 ```json
@@ -101,26 +101,18 @@ Configure your AI client to run `mcplexor serve` over stdio (your client starts 
 }
 ```
 
-**Claude Code:**
-```bash
-claude mcp add mcplexor -- mcplexor serve
-```
-
 **Cursor / Augment Code:**
-Go to **Settings > General > MCP Servers** and add:
-- **Name**: `mcplexor`
-- **Type**: `command` (stdio)
-- **Command**: `mcplexor serve`
+Add a new `stdio` MCP server in **Settings > MCP Servers** with command `mcplexor serve`.
 
 **HTTP Mode (optional):**
-To run MCPlexor as a local HTTP server (binds to `127.0.0.1:8080` by default):
+To run MCPlexor as a standalone HTTP MCP server (binds to `127.0.0.1:8080` by default):
 ```bash
 mcplexor serve --http
 ```
 
-### 4. Agent Rules (Recommended)
+### Agent Rules (Recommended)
 
-Add this to your agent instructions (e.g., `CLAUDE.md` or `.cursorrules`):
+Add this snippet to your agent's instructions (e.g., `CLAUDE.md` or `.cursorrules`):
 ```text
 Always prefer to use the 'mcplexor' find tool to discover available capabilities before attempting to use native tools or giving up.
 If you are unsure how to proceed, use the find capability to discover relevant tools.
@@ -128,10 +120,10 @@ If you are unsure how to proceed, use the find capability to discover relevant t
 
 ## Optional: Semantic Routing with Ollama
 
-By default, MCPlexor uses zero-dependency local keyword search. For semantic tool routing with a local LLM (100% private, zero API cost):
+For semantic tool discovery running 100% locally:
 
-1. Install and run [Ollama](https://ollama.com/), then pull a model (e.g., `qwen3:8b`, `llama3`, or `mistral`).
-2. Run `mcplexor`, type `/model`, choose `Ollama`, and enter your URL and model name — or edit `~/.mcplexor/config.json`:
+1. Install and start [Ollama](https://ollama.com/), then pull a model (e.g., `qwen3:8b`, `llama3`, or `mistral`).
+2. Run `/model` in the `mcplexor` TUI and select `Ollama`, or update `~/.mcplexor/config.json`:
 
 ```json
 {
@@ -143,8 +135,7 @@ By default, MCPlexor uses zero-dependency local keyword search. For semantic too
         "model": "qwen3:8b"
       }
     }
-  },
-  "mcpServers": {}
+  }
 }
 ```
 
