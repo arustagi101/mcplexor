@@ -56,7 +56,7 @@ curl -fsSL https://raw.githubusercontent.com/arustagi101/mcplexor/main/install.s
 
 **Go install:**
 ```bash
-go install -tags=mcp_go_client_oauth github.com/arustagi101/mcplexor@latest
+go install github.com/arustagi101/mcplexor@latest
 ```
 
 Or download a binary from [GitHub Releases](https://github.com/arustagi101/mcplexor/releases), or build from source (`git clone https://github.com/arustagi101/mcplexor.git && cd mcplexor && make build`).

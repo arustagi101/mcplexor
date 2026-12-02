@@ -8,6 +8,9 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -18,17 +21,20 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Vet
+      - name: Check formatting
         run: |
-          go vet ./...
-          go vet -tags=mcp_go_client_oauth ./...
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "The following files are not gofmt-formatted:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
 
       - name: Test
-        run: |
-          go test -v ./...
-          go test -v -tags=mcp_go_client_oauth ./...
+        run: go test -race -v ./...
 
       - name: Build
-        run: |
-          go build ./...
-          go build -tags=mcp_go_client_oauth ./...
+        run: go build ./...

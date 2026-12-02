@@ -8,12 +8,11 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/arustagi101/mcplexor/internal/app"
-	"github.com/arustagi101/mcplexor/internal/config"
 	"github.com/arustagi101/mcplexor/internal/mcp/server"
 	"github.com/arustagi101/mcplexor/internal/tui/commands"
 )
 
-// ViewState represents the current view state
+// ViewState represents the current view state.
 type ViewState int
 
 const (
@@ -21,15 +20,12 @@ const (
 	ViewModelConfig
 	ViewHelp
 	ViewServerList
-	ViewServerLogs
 )
 
-// Model is the main TUI model
+// Model is the main TUI model.
 type Model struct {
-	// App context
 	app *app.App
 
-	// UI state
 	viewState       ViewState
 	width           int
 	height          int
@@ -37,7 +33,6 @@ type Model struct {
 	quitting        bool
 	showCommandMenu bool
 
-	// Command palette
 	commandInput    textinput.Model
 	commandRegistry *commands.Registry
 	suggestions     []*commands.Command
@@ -49,51 +44,45 @@ type Model struct {
 	ollamaInputs       []textinput.Model
 	spinner            spinner.Model
 
-	// Messages
 	statusMessage string
 	errorMessage  string
 
-	// Loading state
 	loading        bool
 	loadingMessage string
 
-	// Server list
 	servers          []string
 	selectedServer   int
 	serverListOffset int
-	showToolNames    bool // Show tool names for selected server
+	showToolNames    bool
 }
 
-// NewModel creates a new TUI model
+// NewModel creates a new TUI model.
 func NewModel(a *app.App) *Model {
-	// Command input
+	cfg := a.GetConfig()
+
 	cmdInput := textinput.New()
 	cmdInput.Placeholder = "Type a command..."
 	cmdInput.CharLimit = 100
 	cmdInput.Width = 50
 	cmdInput.Prompt = ""
 
-	// Ollama URL input
 	ollamaURLInput := textinput.New()
 	ollamaURLInput.Placeholder = "http://localhost:11434"
 	ollamaURLInput.CharLimit = 200
 	ollamaURLInput.Width = 60
-	ollamaURLInput.SetValue(a.Config.GetOllamaURL())
+	ollamaURLInput.SetValue(cfg.GetOllamaURL())
 
-	// Ollama model input
 	ollamaModelInput := textinput.New()
 	ollamaModelInput.Placeholder = "qwen3:8b"
 	ollamaModelInput.CharLimit = 100
 	ollamaModelInput.Width = 60
-	if a.Config.Settings != nil && a.Config.Settings.Search != nil && a.Config.Settings.Search.Ollama != nil && a.Config.Settings.Search.Ollama.Model != "" {
-		ollamaModelInput.SetValue(a.Config.Settings.Search.Ollama.Model)
+	if cfg.Settings != nil && cfg.Settings.Search != nil && cfg.Settings.Search.Ollama != nil && cfg.Settings.Search.Ollama.Model != "" {
+		ollamaModelInput.SetValue(cfg.Settings.Search.Ollama.Model)
 	}
 
-	// Spinner for loading states
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
 
-	// Command registry
 	registry := commands.NewRegistry()
 	initialSuggestions := registry.List()
 
@@ -113,21 +102,18 @@ func NewModel(a *app.App) *Model {
 	}
 }
 
-// Init initializes the model
+// Init initializes the model (alt-screen is already configured via tea.WithAltScreen in main).
 func (m *Model) Init() tea.Cmd {
 	return tea.Batch(
-		tea.EnterAltScreen,
 		m.spinner.Tick,
 		m.startServersAsync(),
 	)
 }
 
-// serversStartedMsg signals that server startup is complete
 type serversStartedMsg struct {
 	err error
 }
 
-// startServersAsync starts servers in the background
 func (m *Model) startServersAsync() tea.Cmd {
 	return func() tea.Msg {
 		err := m.app.StartServers()
@@ -159,62 +145,52 @@ func (m *Model) GetServerStatus(name string) (string, error) {
 }
 
 func (m *Model) AuthenticateServerOAuth(name string) error {
-	// Get server URL
 	url, err := m.app.Manager.GetServerURL(name)
 	if err != nil {
 		return err
 	}
 
-	// Get server config to find ClientID
-	serverCfg := m.app.Config.McpServers[name]
+	cfg := m.app.GetConfig()
 	var clientID string
-	if serverCfg != nil {
+	if serverCfg := cfg.McpServers[name]; serverCfg != nil {
 		clientID = serverCfg.ClientID
 	}
 
-	// Call OAuth authenticate function
 	return server.AuthenticateServer(url, clientID, m.app.Logger)
 }
 
 func (m *Model) ReauthenticateServerOAuth(name string) error {
-	// Get server URL
 	url, err := m.app.Manager.GetServerURL(name)
 	if err != nil {
 		return err
 	}
 
-	// Get server config to find ClientID
-	serverCfg := m.app.Config.McpServers[name]
+	cfg := m.app.GetConfig()
 	var clientID string
-	if serverCfg != nil {
+	if serverCfg := cfg.McpServers[name]; serverCfg != nil {
 		clientID = serverCfg.ClientID
 	}
 
-	// Call OAuth reauthenticate function
 	return server.ReauthenticateServer(url, clientID, m.app.Logger)
 }
 
 func (m *Model) LogoutServerOAuth(name string) error {
-	// Get server URL
 	url, err := m.app.Manager.GetServerURL(name)
 	if err != nil {
 		return err
 	}
 
-	// Call OAuth logout function
 	return server.LogoutServer(url, m.app.Logger)
 }
 
 func (m *Model) GetConfig() interface{} {
-	return m.app.Config
+	return m.app.GetConfig()
 }
 
 func (m *Model) SaveConfig() error {
-	loader := config.NewFileLoader()
-	return loader.Save(m.app.ConfigPath, m.app.Config)
+	return m.app.SaveConfig()
 }
 
-// Helper to create command context
 func (m *Model) createCommandContext(args []string) *commands.Context {
 	return &commands.Context{
 		Args: args,
@@ -222,7 +198,6 @@ func (m *Model) createCommandContext(args []string) *commands.Context {
 	}
 }
 
-// updateSuggestions updates command suggestions based on input
 func (m *Model) updateSuggestions() {
 	input := m.commandInput.Value()
 	if len(input) == 0 {
@@ -236,34 +211,23 @@ func (m *Model) updateSuggestions() {
 	}
 }
 
-// resetModelSetup resets the model setup state
 func (m *Model) resetModelSetup() {
+	cfg := m.app.GetConfig()
 	m.modelStep = 0
 	m.modelBackendChoice = 0
 	for i := range m.ollamaInputs {
 		m.ollamaInputs[i].Reset()
 	}
-	m.ollamaInputs[0].SetValue(m.app.Config.GetOllamaURL())
-	if m.app.Config.Settings != nil && m.app.Config.Settings.Search != nil && m.app.Config.Settings.Search.Ollama != nil && m.app.Config.Settings.Search.Ollama.Model != "" {
-		m.ollamaInputs[1].SetValue(m.app.Config.Settings.Search.Ollama.Model)
+	m.ollamaInputs[0].SetValue(cfg.GetOllamaURL())
+	if cfg.Settings != nil && cfg.Settings.Search != nil && cfg.Settings.Search.Ollama != nil && cfg.Settings.Search.Ollama.Model != "" {
+		m.ollamaInputs[1].SetValue(cfg.Settings.Search.Ollama.Model)
 	}
 }
 
-// parseCommand parses a command string into name and args
 func parseCommand(input string) (string, []string) {
 	parts := strings.Fields(input)
 	if len(parts) == 0 {
 		return "", nil
 	}
-
-	// Handle multi-word commands like "server start"
-	if len(parts) >= 2 {
-		twoWord := parts[0] + " " + parts[1]
-		// Check if it's a two-word command
-		if parts[0] == "server" {
-			return twoWord, parts[2:]
-		}
-	}
-
 	return parts[0], parts[1:]
 }

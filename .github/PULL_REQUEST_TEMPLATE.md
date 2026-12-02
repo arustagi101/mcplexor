@@ -8,6 +8,7 @@
 
 ## Testing
 
-- [ ] `go vet ./...` and `go vet -tags=mcp_go_client_oauth ./...`
-- [ ] `go test -race ./...` and `go test -race -tags=mcp_go_client_oauth ./...`
-- [ ] `go build ./...` and `go build -tags=mcp_go_client_oauth ./...`
+- [ ] `gofmt -l .` returns no unformatted files
+- [ ] `go vet ./...`
+- [ ] `go test -race ./...`
+- [ ] `go build ./...`

@@ -1,19 +1,15 @@
-.PHONY: build build-no-oauth test vet clean
+.PHONY: format build test vet clean deps release
 
 format:
 	go fmt ./...
 
-# Build with OAuth support (default, recommended)
+# Build binary
 build:
-	go build -tags=mcp_go_client_oauth -o mcplexor .
-
-# Build without OAuth support
-build-no-oauth:
 	go build -o mcplexor .
 
-# Run tests
+# Run tests with race detector
 test:
-	go test ./...
+	go test -race ./...
 
 # Run go vet
 vet:
@@ -28,6 +24,6 @@ deps:
 	go mod download
 	go mod tidy
 
-# Build for release (with OAuth)
+# Build for release
 release: vet test
-	go build -tags=mcp_go_client_oauth -ldflags="-s -w" -o mcplexor .
+	go build -ldflags="-s -w" -o mcplexor .

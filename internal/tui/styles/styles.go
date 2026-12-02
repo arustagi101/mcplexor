@@ -1,8 +1,6 @@
 package styles
 
 import (
-	"fmt"
-
 	"github.com/charmbracelet/lipgloss"
 )
 
@@ -20,15 +18,6 @@ var (
 
 // Box styles
 var (
-	// TitleBox is the main title box style
-	TitleBox = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(ColorPrimary).
-			BorderStyle(lipgloss.RoundedBorder()).
-			BorderForeground(ColorPrimary).
-			Padding(0, 2).
-			Align(lipgloss.Center)
-
 	// SectionBox is a section container
 	SectionBox = lipgloss.NewStyle().
 			BorderStyle(lipgloss.RoundedBorder()).
@@ -155,32 +144,3 @@ var (
 				Bold(true).
 				Background(ColorSubtle)
 )
-
-// Helper functions
-
-// StatusIndicator returns a styled status indicator
-func StatusIndicator(running bool) string {
-	if running {
-		return StatusRunning.Render("● Running")
-	}
-	return StatusStopped.Render("○ Stopped")
-}
-
-// FormatUptime formats a duration for display
-func FormatUptime(d int64) string {
-	if d == 0 {
-		return "-"
-	}
-
-	seconds := d
-	minutes := seconds / 60
-	hours := minutes / 60
-
-	if hours > 0 {
-		return Muted.Render(fmt.Sprintf("%dh %dm", hours, minutes%60))
-	}
-	if minutes > 0 {
-		return Muted.Render(fmt.Sprintf("%dm", minutes))
-	}
-	return Muted.Render(fmt.Sprintf("%ds", seconds))
-}

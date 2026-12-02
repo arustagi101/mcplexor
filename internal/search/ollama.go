@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -25,6 +26,11 @@ User Query:
 %s`
 )
 
+var (
+	thinkBlockRe = regexp.MustCompile(`(?is)<think>.*?</think>`)
+	listPrefixRe = regexp.MustCompile(`^\s*(?:[-*•]|\d+[.)])\s*`)
+)
+
 // OllamaBackend uses a local Ollama LLM for tool search.
 type OllamaBackend struct {
 	baseURL    string
@@ -36,7 +42,7 @@ type OllamaBackend struct {
 // NewOllamaBackend creates a backend that calls a local Ollama instance.
 func NewOllamaBackend(baseURL, model string, logger *slog.Logger) *OllamaBackend {
 	return &OllamaBackend{
-		baseURL: baseURL,
+		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		model:   model,
 		httpClient: &http.Client{
 			Timeout: 60 * time.Second,
@@ -80,14 +86,14 @@ func (b *OllamaBackend) Search(ctx context.Context, toolsStr string, query strin
 		return nil, fmt.Errorf("failed to marshal ollama request: %w", err)
 	}
 
-	url := b.baseURL + "/api/chat"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
+	endpoint := b.baseURL + "/api/chat"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create ollama request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	b.logger.Info("Calling Ollama", "model", b.model, "url", url)
+	b.logger.Info("Calling Ollama", "model", b.model, "url", endpoint)
 
 	resp, err := b.httpClient.Do(req)
 	if err != nil {
@@ -109,17 +115,41 @@ func (b *OllamaBackend) Search(ctx context.Context, toolsStr string, query strin
 		return nil, fmt.Errorf("failed to parse ollama response: %w", err)
 	}
 
-	// Parse comma-separated tool names from the response.
 	raw := chatResp.Message.Content
 	b.logger.Debug("Ollama response", "content", raw)
 
+	return &SearchResult{Tools: parseToolNames(raw)}, nil
+}
+
+// parseToolNames extracts ordered, deduplicated tool names from an LLM response,
+// stripping reasoning blocks (<think>...</think>), markdown list prefixes, backticks, and quotes.
+func parseToolNames(raw string) []string {
+	cleaned := thinkBlockRe.ReplaceAllString(raw, "")
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" {
+		return nil
+	}
+
+	seen := make(map[string]struct{})
 	var tools []string
-	for _, part := range strings.Split(raw, ",") {
-		name := strings.TrimSpace(part)
-		if name != "" {
+
+	// Split by newlines first, then commas
+	for _, line := range strings.Split(cleaned, "\n") {
+		line = listPrefixRe.ReplaceAllString(line, "")
+		for _, part := range strings.Split(line, ",") {
+			name := strings.TrimSpace(part)
+			name = strings.Trim(name, "`\"'")
+			name = strings.TrimSpace(name)
+			if name == "" {
+				continue
+			}
+			if _, exists := seen[name]; exists {
+				continue
+			}
+			seen[name] = struct{}{}
 			tools = append(tools, name)
 		}
 	}
 
-	return &SearchResult{Tools: tools}, nil
+	return tools
 }

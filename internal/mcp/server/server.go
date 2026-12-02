@@ -2,64 +2,91 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/arustagi101/mcplexor/internal/config"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// Server represents a managed MCP server connection using actor pattern
+// ErrServerShutDown is returned when an operation is attempted on a shut-down Server.
+var ErrServerShutDown = errors.New("server is shut down")
+
+// Server represents a managed MCP server connection using an actor pattern.
+// Blocking I/O (connect, tool calls, tool refresh) runs outside the actor loop
+// so status/info queries and concurrent tool calls never head-of-line block.
 type Server struct {
-	name   string
-	config *config.ServerConfig
-	logger *slog.Logger
+	name          string
+	config        *config.ServerConfig
+	clientVersion string
+	logger        *slog.Logger
 
-	// Command channel - all operations go through here
-	cmdCh chan serverCommand
-
-	// Event output channel
+	cmdCh   chan serverCommand
 	eventCh chan<- Event
 
-	// Done channel for shutdown
-	doneCh chan struct{}
+	doneCh       chan struct{}
+	shutdownOnce sync.Once
 }
 
-// serverCommand is the base interface for all server commands
 type serverCommand interface {
-	execute(s *serverState, logger *slog.Logger) error
+	execute(s *serverState, logger *slog.Logger)
 }
 
-// serverState is the internal state owned by the actor goroutine
+// serverState is owned exclusively by the actor goroutine.
 type serverState struct {
-	name      string
-	config    *config.ServerConfig
-	client    *mcp.Client
-	session   *mcp.ClientSession
-	ctx       context.Context
-	cancel    context.CancelFunc
-	status    Status
-	startedAt time.Time
-	errorMsg  string
-	tools     []*mcp.Tool
-	eventCh   chan<- Event
-	cmdCh     chan serverCommand // for internal async updates
+	name          string
+	config        *config.ServerConfig
+	clientVersion string
+	client        *mcp.Client
+	session       *mcp.ClientSession
+	ctx           context.Context
+	cancel        context.CancelFunc
+	status        Status
+	startedAt     time.Time
+	errorMsg      string
+	tools         []*mcp.Tool
+	eventCh       chan<- Event
 }
 
-// Command types with embedded response channels
+// Actor commands
 
-type startCommand struct {
+type prepareStartCommand struct {
+	parentCtx context.Context
+	resultCh  chan prepareStartResult
+}
+
+type prepareStartResult struct {
+	cfg           *config.ServerConfig
+	clientVersion string
+	ctx           context.Context
+	cancel        context.CancelFunc
+	err           error
+}
+
+type finishStartCommand struct {
 	ctx      context.Context
+	cancel   context.CancelFunc
+	client   *mcp.Client
+	session  *mcp.ClientSession
+	tools    []*mcp.Tool
+	err      error
 	resultCh chan error
 }
 
 type stopCommand struct {
-	resultCh chan error
+	resultCh chan stopResult
+}
+
+type stopResult struct {
+	session *mcp.ClientSession
+	cancel  context.CancelFunc
 }
 
 type getStatusCommand struct {
@@ -75,170 +102,337 @@ type getToolsCommand struct {
 }
 
 type getSessionCommand struct {
-	resultCh chan *mcp.ClientSession
+	resultCh chan sessionSnapshot
 }
 
-type callToolCommand struct {
-	ctx      context.Context
-	name     string
-	args     map[string]interface{}
-	resultCh chan callToolResult
-}
-
-type callToolResult struct {
-	result *mcp.CallToolResult
-	err    error
+type sessionSnapshot struct {
+	status  Status
+	session *mcp.ClientSession
 }
 
 type updateConfigCommand struct {
 	cfg      *config.ServerConfig
-	resultCh chan bool // returns true if restart is needed
+	resultCh chan bool
 }
 
-type refreshToolsCommand struct {
-	ctx      context.Context
-	resultCh chan error
-}
-
-// Internal command to update tools from async fetch
 type updateToolsCommand struct {
-	tools []*mcp.Tool
+	tools    []*mcp.Tool
+	resultCh chan struct{}
 }
 
-// NewServer creates a new server instance with actor pattern
-func NewServer(name string, cfg *config.ServerConfig, logger *slog.Logger, eventCh chan<- Event) *Server {
+// NewServer creates a new server instance (actor pattern) reporting the given MCP client version.
+func NewServer(name string, cfg *config.ServerConfig, clientVersion string, logger *slog.Logger, eventCh chan<- Event) *Server {
+	if clientVersion == "" {
+		clientVersion = "dev"
+	}
 	s := &Server{
-		name:    name,
-		config:  cfg,
-		logger:  logger.With("server", name),
-		cmdCh:   make(chan serverCommand, 10),
-		eventCh: eventCh,
-		doneCh:  make(chan struct{}),
+		name:          name,
+		config:        cfg,
+		clientVersion: clientVersion,
+		logger:        logger.With("server", name),
+		cmdCh:         make(chan serverCommand, 16),
+		eventCh:       eventCh,
+		doneCh:        make(chan struct{}),
 	}
 
-	// Start the actor goroutine
 	go s.run()
 
 	return s
 }
 
-// run is the actor goroutine that owns all server state
 func (s *Server) run() {
 	state := &serverState{
-		name:    s.name,
-		config:  s.config,
-		status:  StatusStopped,
-		tools:   make([]*mcp.Tool, 0),
-		eventCh: s.eventCh,
-		cmdCh:   s.cmdCh, // for internal async updates
+		name:          s.name,
+		config:        s.config,
+		clientVersion: s.clientVersion,
+		status:        StatusStopped,
+		tools:         make([]*mcp.Tool, 0),
+		eventCh:       s.eventCh,
 	}
 
 	for {
 		select {
 		case cmd := <-s.cmdCh:
-			if err := cmd.execute(state, s.logger); err != nil {
-				s.logger.Debug("Command error", "error", err)
-			}
+			cmd.execute(state, s.logger)
 		case <-s.doneCh:
-			// Cleanup before exiting
 			if state.session != nil {
-				state.session.Close()
+				_ = state.session.Close()
+				state.session = nil
 			}
 			if state.cancel != nil {
 				state.cancel()
+				state.cancel = nil
 			}
 			return
 		}
 	}
 }
 
-// Name returns the server name (immutable, no channel needed)
+func (s *Server) sendCmd(cmd serverCommand) bool {
+	select {
+	case <-s.doneCh:
+		return false
+	default:
+	}
+	select {
+	case s.cmdCh <- cmd:
+		return true
+	case <-s.doneCh:
+		return false
+	}
+}
+
+// Name returns the server name (immutable, no channel needed).
 func (s *Server) Name() string {
 	return s.name
 }
 
-// Status returns the current server status
+// Status returns the current server status.
 func (s *Server) Status() Status {
 	resultCh := make(chan Status, 1)
-	s.cmdCh <- &getStatusCommand{resultCh: resultCh}
-	return <-resultCh
+	if !s.sendCmd(&getStatusCommand{resultCh: resultCh}) {
+		return StatusStopped
+	}
+	select {
+	case st := <-resultCh:
+		return st
+	case <-s.doneCh:
+		return StatusStopped
+	}
 }
 
-// Info returns server information
+// Info returns server information.
 func (s *Server) Info() ServerInfo {
 	resultCh := make(chan ServerInfo, 1)
-	s.cmdCh <- &getInfoCommand{resultCh: resultCh}
-	return <-resultCh
+	if !s.sendCmd(&getInfoCommand{resultCh: resultCh}) {
+		return ServerInfo{Name: s.name, Status: StatusStopped}
+	}
+	select {
+	case info := <-resultCh:
+		return info
+	case <-s.doneCh:
+		return ServerInfo{Name: s.name, Status: StatusStopped}
+	}
 }
 
-// Start starts the server connection
-func (s *Server) Start(parentCtx context.Context) error {
-	resultCh := make(chan error, 1)
-	s.cmdCh <- &startCommand{ctx: parentCtx, resultCh: resultCh}
-	return <-resultCh
-}
-
-// Stop stops the server connection
-func (s *Server) Stop() error {
-	resultCh := make(chan error, 1)
-	s.cmdCh <- &stopCommand{resultCh: resultCh}
-	return <-resultCh
-}
-
-// Tools returns the list of tools
+// Tools returns a copy of the list of tools.
 func (s *Server) Tools() []*mcp.Tool {
 	resultCh := make(chan []*mcp.Tool, 1)
-	s.cmdCh <- &getToolsCommand{resultCh: resultCh}
-	return <-resultCh
+	if !s.sendCmd(&getToolsCommand{resultCh: resultCh}) {
+		return nil
+	}
+	select {
+	case tools := <-resultCh:
+		return tools
+	case <-s.doneCh:
+		return nil
+	}
 }
 
-// Session returns the active MCP session
+// Session returns the active MCP session.
 func (s *Server) Session() *mcp.ClientSession {
-	resultCh := make(chan *mcp.ClientSession, 1)
-	s.cmdCh <- &getSessionCommand{resultCh: resultCh}
-	return <-resultCh
+	snap, ok := s.sessionSnapshot()
+	if !ok {
+		return nil
+	}
+	return snap.session
 }
 
-// UpdateConfig updates the server configuration
+func (s *Server) sessionSnapshot() (sessionSnapshot, bool) {
+	resultCh := make(chan sessionSnapshot, 1)
+	if !s.sendCmd(&getSessionCommand{resultCh: resultCh}) {
+		return sessionSnapshot{}, false
+	}
+	select {
+	case snap := <-resultCh:
+		return snap, true
+	case <-s.doneCh:
+		return sessionSnapshot{}, false
+	}
+}
+
+// UpdateConfig updates the server configuration and returns true if a restart is needed.
 func (s *Server) UpdateConfig(cfg *config.ServerConfig) bool {
 	resultCh := make(chan bool, 1)
-	s.cmdCh <- &updateConfigCommand{cfg: cfg, resultCh: resultCh}
-	return <-resultCh
-}
-
-// RefreshTools re-fetches the tools list from the server (useful for HTTP servers)
-func (s *Server) RefreshTools(ctx context.Context) error {
-	resultCh := make(chan error, 1)
-	s.cmdCh <- &refreshToolsCommand{ctx: ctx, resultCh: resultCh}
-	return <-resultCh
-}
-
-// CallTool invokes a tool on this server
-func (s *Server) CallTool(ctx context.Context, name string, args map[string]interface{}) (*mcp.CallToolResult, error) {
-	resultCh := make(chan callToolResult, 1)
-	s.cmdCh <- &callToolCommand{
-		ctx:      ctx,
-		name:     name,
-		args:     args,
-		resultCh: resultCh,
+	if !s.sendCmd(&updateConfigCommand{cfg: cfg, resultCh: resultCh}) {
+		return false
 	}
-	result := <-resultCh
-	return result.result, result.err
+	select {
+	case restartNeeded := <-resultCh:
+		return restartNeeded
+	case <-s.doneCh:
+		return false
+	}
 }
 
-// Shutdown signals the actor to stop
-func (s *Server) Shutdown() {
-	close(s.doneCh)
+// Start connects to the upstream server and fetches its initial tool list.
+// Network/process I/O runs outside the actor loop so Status/Info remain responsive.
+func (s *Server) Start(parentCtx context.Context) error {
+	prepCh := make(chan prepareStartResult, 1)
+	if !s.sendCmd(&prepareStartCommand{parentCtx: parentCtx, resultCh: prepCh}) {
+		return ErrServerShutDown
+	}
+
+	var prep prepareStartResult
+	select {
+	case prep = <-prepCh:
+	case <-s.doneCh:
+		return ErrServerShutDown
+	}
+	if prep.err != nil {
+		return prep.err
+	}
+
+	// Create MCP client and connect outside the actor goroutine
+	client := mcp.NewClient(
+		&mcp.Implementation{
+			Name:    "mcplexor",
+			Version: prep.clientVersion,
+		},
+		nil,
+	)
+
+	var (
+		session *mcp.ClientSession
+		err     error
+	)
+	switch prep.cfg.GetType() {
+	case config.ServerTypeStdio:
+		session, err = connectStdio(prep.ctx, client, prep.cfg, s.logger)
+	case config.ServerTypeHTTP, config.ServerTypeSSE:
+		session, err = connectHTTP(prep.ctx, client, prep.cfg, s.logger)
+	default:
+		err = fmt.Errorf("unsupported server type: %s", prep.cfg.GetType())
+	}
+
+	var tools []*mcp.Tool
+	if err == nil && session != nil {
+		fetchCtx, cancel := context.WithTimeout(prep.ctx, 30*time.Second)
+		listRes, listErr := session.ListTools(fetchCtx, nil)
+		cancel()
+		if listErr != nil {
+			s.logger.Warn("Failed to fetch initial tools", "error", listErr)
+		} else if listRes != nil {
+			tools = listRes.Tools
+		}
+	}
+
+	finishCh := make(chan error, 1)
+	if !s.sendCmd(&finishStartCommand{
+		ctx:      prep.ctx,
+		cancel:   prep.cancel,
+		client:   client,
+		session:  session,
+		tools:    tools,
+		err:      err,
+		resultCh: finishCh,
+	}) {
+		if session != nil {
+			_ = session.Close()
+		}
+		prep.cancel()
+		return ErrServerShutDown
+	}
+
+	select {
+	case resErr := <-finishCh:
+		return resErr
+	case <-s.doneCh:
+		return ErrServerShutDown
+	}
 }
 
-// Command implementations
+// Stop stops the server connection and clears cached tool state.
+func (s *Server) Stop() error {
+	resultCh := make(chan stopResult, 1)
+	if !s.sendCmd(&stopCommand{resultCh: resultCh}) {
+		return nil
+	}
 
-func (c *getStatusCommand) execute(s *serverState, logger *slog.Logger) error {
-	c.resultCh <- s.status
+	var res stopResult
+	select {
+	case res = <-resultCh:
+	case <-s.doneCh:
+		return nil
+	}
+
+	// Close session and cancel context outside the actor loop
+	if res.session != nil {
+		_ = res.session.Close()
+	}
+	if res.cancel != nil {
+		res.cancel()
+	}
 	return nil
 }
 
-func (c *getInfoCommand) execute(s *serverState, logger *slog.Logger) error {
+// RefreshTools re-fetches the tools list from the server outside the actor loop.
+func (s *Server) RefreshTools(ctx context.Context) error {
+	snap, ok := s.sessionSnapshot()
+	if !ok {
+		return ErrServerShutDown
+	}
+	if snap.status != StatusRunning || snap.session == nil {
+		return fmt.Errorf("server not running")
+	}
+
+	s.logger.Debug("Refreshing tools list")
+
+	fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	result, err := snap.session.ListTools(fetchCtx, nil)
+	if err != nil {
+		s.logger.Warn("Failed to refresh tools", "error", err)
+		return err
+	}
+
+	ackCh := make(chan struct{}, 1)
+	if !s.sendCmd(&updateToolsCommand{tools: result.Tools, resultCh: ackCh}) {
+		return ErrServerShutDown
+	}
+	select {
+	case <-ackCh:
+		return nil
+	case <-s.doneCh:
+		return ErrServerShutDown
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// CallTool invokes a tool on this server without blocking the server actor loop.
+func (s *Server) CallTool(ctx context.Context, name string, args map[string]interface{}) (*mcp.CallToolResult, error) {
+	snap, ok := s.sessionSnapshot()
+	if !ok {
+		return nil, ErrServerShutDown
+	}
+	if snap.status != StatusRunning || snap.session == nil {
+		return nil, fmt.Errorf("server not running")
+	}
+
+	s.logger.Debug("Calling tool", "name", name)
+
+	return snap.session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      name,
+		Arguments: args,
+	})
+}
+
+// Shutdown signals the actor to stop (idempotent).
+func (s *Server) Shutdown() {
+	s.shutdownOnce.Do(func() {
+		close(s.doneCh)
+	})
+}
+
+// Command implementations (all fast, non-blocking state transitions)
+
+func (c *getStatusCommand) execute(s *serverState, logger *slog.Logger) {
+	c.resultCh <- s.status
+}
+
+func (c *getInfoCommand) execute(s *serverState, logger *slog.Logger) {
 	var uptime time.Duration
 	if s.status == StatusRunning && !s.startedAt.IsZero() {
 		uptime = time.Since(s.startedAt)
@@ -251,7 +445,6 @@ func (c *getInfoCommand) execute(s *serverState, logger *slog.Logger) error {
 		totalTokens += EstimateTokens(t)
 	}
 
-	// Get description from config if available
 	description := ""
 	if s.config != nil {
 		description = s.config.Description
@@ -268,158 +461,164 @@ func (c *getInfoCommand) execute(s *serverState, logger *slog.Logger) error {
 		ToolCount:   len(s.tools),
 		TokenCount:  totalTokens,
 	}
-	return nil
 }
 
-func (c *getToolsCommand) execute(s *serverState, logger *slog.Logger) error {
-	// Return a copy to prevent external mutation
+func (c *getToolsCommand) execute(s *serverState, logger *slog.Logger) {
 	tools := make([]*mcp.Tool, len(s.tools))
 	copy(tools, s.tools)
 	c.resultCh <- tools
-	return nil
 }
 
-func (c *getSessionCommand) execute(s *serverState, logger *slog.Logger) error {
-	c.resultCh <- s.session
-	return nil
+func (c *getSessionCommand) execute(s *serverState, logger *slog.Logger) {
+	c.resultCh <- sessionSnapshot{
+		status:  s.status,
+		session: s.session,
+	}
 }
 
-func (c *startCommand) execute(s *serverState, logger *slog.Logger) error {
+func (c *prepareStartCommand) execute(s *serverState, logger *slog.Logger) {
 	if s.status == StatusRunning {
-		c.resultCh <- fmt.Errorf("server already running")
-		return nil
+		c.resultCh <- prepareStartResult{err: fmt.Errorf("server already running")}
+		return
+	}
+	if s.status == StatusStarting {
+		c.resultCh <- prepareStartResult{err: fmt.Errorf("server is already starting")}
+		return
+	}
+	if s.config == nil {
+		c.resultCh <- prepareStartResult{err: fmt.Errorf("server configuration is missing")}
+		return
 	}
 
 	logger.Info("Starting server connection")
 	s.status = StatusStarting
 	s.errorMsg = ""
 
-	// Create context for this server
-	s.ctx, s.cancel = context.WithCancel(c.ctx)
+	ctx, cancel := context.WithCancel(c.parentCtx)
+	s.ctx = ctx
+	s.cancel = cancel
 
-	// Create MCP client
-	s.client = mcp.NewClient(
-		&mcp.Implementation{
-			Name:    "mcplexor",
-			Version: "1.0.0",
-		},
-		nil,
-	)
+	c.resultCh <- prepareStartResult{
+		cfg:           s.config,
+		clientVersion: s.clientVersion,
+		ctx:           ctx,
+		cancel:        cancel,
+	}
+}
 
-	// Connect based on server type
-	var err error
-	switch s.config.GetType() {
-	case config.ServerTypeStdio:
-		err = connectStdio(s, logger)
-	case config.ServerTypeHTTP, config.ServerTypeSSE:
-		err = connectHTTP(s, logger)
-	default:
-		err = fmt.Errorf("unsupported server type: %s", s.config.GetType())
+func (c *finishStartCommand) execute(s *serverState, logger *slog.Logger) {
+	// If the server was stopped while connecting, discard the new session cleanly
+	if s.status != StatusStarting || s.ctx != c.ctx {
+		if c.session != nil {
+			_ = c.session.Close()
+		}
+		if c.cancel != nil {
+			c.cancel()
+		}
+		c.resultCh <- fmt.Errorf("server start aborted")
+		return
 	}
 
-	if err != nil {
+	if c.err != nil {
 		s.status = StatusError
-		s.errorMsg = err.Error()
-		logger.Error("Failed to start", "error", err)
-		c.resultCh <- err
-		return nil
+		s.errorMsg = c.err.Error()
+		s.tools = make([]*mcp.Tool, 0)
+		s.startedAt = time.Time{}
+		if s.cancel != nil {
+			s.cancel()
+			s.cancel = nil
+		}
+		s.ctx = nil
+		logger.Error("Failed to start", "error", c.err)
+		sendEvent(s.eventCh, Event{
+			Type:      EventServerError,
+			Server:    s.name,
+			Timestamp: time.Now(),
+			Data:      c.err,
+		}, logger)
+		c.resultCh <- c.err
+		return
 	}
 
+	s.client = c.client
+	s.session = c.session
 	s.status = StatusRunning
 	s.startedAt = time.Now()
+	if c.tools != nil {
+		s.tools = c.tools
+	} else {
+		s.tools = make([]*mcp.Tool, 0)
+	}
 
-	logger.Info("Server connected")
+	logger.Info("Server connected", "tools", len(s.tools))
 
-	// Send event
 	sendEvent(s.eventCh, Event{
 		Type:      EventServerStarted,
 		Server:    s.name,
 		Timestamp: time.Now(),
 	}, logger)
 
-	// Fetch tools asynchronously - capture what we need before spawning goroutine
-	session := s.session
-	ctx := s.ctx
+	if len(s.tools) > 0 {
+		sendEvent(s.eventCh, Event{
+			Type:      EventToolsChanged,
+			Server:    s.name,
+			Timestamp: time.Now(),
+			Data:      s.tools,
+		}, logger)
+	}
 
 	c.resultCh <- nil
-
-	// Spawn goroutine to fetch tools and send back via command
-	// We need to pass the command channel so it can send the update back
-	go func(cmdCh chan<- serverCommand, session *mcp.ClientSession, ctx context.Context) {
-		logger.Debug("Fetching tools list")
-
-		if session == nil {
-			logger.Warn("No active session")
-			return
-		}
-
-		fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-
-		result, err := session.ListTools(fetchCtx, nil)
-		if err != nil {
-			logger.Warn("Failed to fetch tools", "error", err)
-			return
-		}
-
-		// Send update back to actor
-		select {
-		case cmdCh <- &updateToolsCommand{tools: result.Tools}:
-		case <-ctx.Done():
-			logger.Debug("Context cancelled while sending tools update")
-		}
-	}(s.cmdCh, session, ctx)
-
-	return nil
 }
 
-func (c *stopCommand) execute(s *serverState, logger *slog.Logger) error {
-	if s.status != StatusRunning {
-		c.resultCh <- nil
-		return nil
+func (c *stopCommand) execute(s *serverState, logger *slog.Logger) {
+	if s.status != StatusRunning && s.status != StatusStarting {
+		c.resultCh <- stopResult{}
+		return
 	}
 
 	logger.Info("Stopping server")
-	s.status = StatusStopping
+	wasRunning := s.status == StatusRunning
 
-	// Close session
-	if s.session != nil {
-		s.session.Close()
-		s.session = nil
-	}
+	sess := s.session
+	cancel := s.cancel
 
-	// Cancel context
-	if s.cancel != nil {
-		s.cancel()
-	}
-
+	s.session = nil
+	s.cancel = nil
+	s.ctx = nil
+	s.tools = make([]*mcp.Tool, 0)
+	s.startedAt = time.Time{}
 	s.status = StatusStopped
 
 	logger.Info("Server stopped")
 
-	// Send event
-	sendEvent(s.eventCh, Event{
-		Type:      EventServerStopped,
-		Server:    s.name,
-		Timestamp: time.Now(),
-	}, logger)
+	if wasRunning {
+		sendEvent(s.eventCh, Event{
+			Type:      EventServerStopped,
+			Server:    s.name,
+			Timestamp: time.Now(),
+		}, logger)
+	}
 
-	c.resultCh <- nil
-	return nil
+	c.resultCh <- stopResult{session: sess, cancel: cancel}
 }
 
-func (c *updateConfigCommand) execute(s *serverState, logger *slog.Logger) error {
-	restartNeeded := !s.config.Equals(c.cfg)
+func (c *updateConfigCommand) execute(s *serverState, logger *slog.Logger) {
+	restartNeeded := s.config == nil || !s.config.Equals(c.cfg)
 	s.config = c.cfg
 	c.resultCh <- restartNeeded
-	return nil
 }
 
-func (c *updateToolsCommand) execute(s *serverState, logger *slog.Logger) error {
+func (c *updateToolsCommand) execute(s *serverState, logger *slog.Logger) {
+	if s.status != StatusRunning {
+		if c.resultCh != nil {
+			c.resultCh <- struct{}{}
+		}
+		return
+	}
+
 	s.tools = c.tools
 	logger.Info("Registered tools", "count", len(c.tools))
 
-	// Send event
 	sendEvent(s.eventCh, Event{
 		Type:      EventToolsChanged,
 		Server:    s.name,
@@ -427,113 +626,54 @@ func (c *updateToolsCommand) execute(s *serverState, logger *slog.Logger) error 
 		Data:      c.tools,
 	}, logger)
 
-	return nil
+	if c.resultCh != nil {
+		c.resultCh <- struct{}{}
+	}
 }
 
-func (c *refreshToolsCommand) execute(s *serverState, logger *slog.Logger) error {
-	if s.status != StatusRunning || s.session == nil {
-		c.resultCh <- fmt.Errorf("server not running")
-		return nil
+// Connection helpers
+
+func connectStdio(ctx context.Context, client *mcp.Client, cfg *config.ServerConfig, logger *slog.Logger) (*mcp.ClientSession, error) {
+	cmd := exec.CommandContext(ctx, cfg.Command, cfg.Args...)
+
+	if cfg.CWD != "" {
+		cmd.Dir = cfg.CWD
 	}
 
-	logger.Debug("Refreshing tools list")
-
-	fetchCtx, cancel := context.WithTimeout(c.ctx, 30*time.Second)
-	defer cancel()
-
-	result, err := s.session.ListTools(fetchCtx, nil)
-	if err != nil {
-		logger.Warn("Failed to refresh tools", "error", err)
-		c.resultCh <- err
-		return nil
-	}
-
-	s.tools = result.Tools
-	logger.Info("Refreshed tools", "count", len(result.Tools))
-
-	// Send event
-	sendEvent(s.eventCh, Event{
-		Type:      EventToolsChanged,
-		Server:    s.name,
-		Timestamp: time.Now(),
-		Data:      result.Tools,
-	}, logger)
-
-	c.resultCh <- nil
-	return nil
-}
-
-func (c *callToolCommand) execute(s *serverState, logger *slog.Logger) error {
-	if s.status != StatusRunning || s.session == nil {
-		c.resultCh <- callToolResult{nil, fmt.Errorf("server not running")}
-		return nil
-	}
-
-	logger.Debug("Calling tool", "name", c.name)
-
-	// Pass arguments directly - the MCP SDK will handle JSON marshaling
-	result, err := s.session.CallTool(c.ctx, &mcp.CallToolParams{
-		Name:      c.name,
-		Arguments: c.args,
-	})
-
-	c.resultCh <- callToolResult{result, err}
-	return nil
-}
-
-// Helper functions
-
-func connectStdio(s *serverState, logger *slog.Logger) error {
-	// Build command
-	cmd := exec.CommandContext(s.ctx, s.config.Command, s.config.Args...)
-
-	// Set working directory if specified
-	if s.config.CWD != "" {
-		cmd.Dir = s.config.CWD
-	}
-
-	// Set environment
 	cmd.Env = os.Environ()
-	for k, v := range s.config.Env {
+	for k, v := range cfg.Env {
 		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
 	}
 
-	// Create CommandTransport (for connecting to stdio servers as a client)
 	transport := &mcp.CommandTransport{
 		Command: cmd,
 	}
 
-	// Connect
-	session, err := s.client.Connect(s.ctx, transport, nil)
+	session, err := client.Connect(ctx, transport, nil)
 	if err != nil {
-		return fmt.Errorf("failed to connect via stdio: %w", err)
+		return nil, fmt.Errorf("failed to connect via stdio: %w", err)
 	}
 
-	s.session = session
-	return nil
+	return session, nil
 }
 
-func connectHTTP(s *serverState, logger *slog.Logger) error {
-	if s.config.URL == "" {
-		return fmt.Errorf("URL is required for HTTP transport")
+func connectHTTP(ctx context.Context, client *mcp.Client, cfg *config.ServerConfig, logger *slog.Logger) (*mcp.ClientSession, error) {
+	if cfg.URL == "" {
+		return nil, fmt.Errorf("URL is required for HTTP transport")
 	}
 
-	// Create base HTTP client with optional OAuth support
 	var baseTransport http.RoundTripper = http.DefaultTransport
 
-	// Add custom headers if specified
-	if len(s.config.Headers) > 0 {
+	if len(cfg.Headers) > 0 {
 		baseTransport = &headerRoundTripper{
-			headers: s.config.Headers,
+			headers: cfg.Headers,
 			base:    baseTransport,
 		}
-		logger.Debug("Added HTTP headers", "count", len(s.config.Headers))
+		logger.Debug("Added HTTP headers", "count", len(cfg.Headers))
 	}
 
-	// Wrap with OAuth transport if no authorization header is provided
-	// This allows automatic OAuth flow when the server returns 401
 	hasAuthHeader := false
-	for k := range s.config.Headers {
+	for k := range cfg.Headers {
 		if strings.ToLower(k) == "authorization" {
 			hasAuthHeader = true
 			break
@@ -542,7 +682,6 @@ func connectHTTP(s *serverState, logger *slog.Logger) error {
 
 	if !hasAuthHeader {
 		logger.Debug("Enabling OAuth support for automatic authentication")
-		// Create OAuth-aware transport
 		oauthTransport, err := createOAuthTransport(baseTransport, logger)
 		if err != nil {
 			logger.Warn("Failed to create OAuth transport, falling back to standard", "error", err)
@@ -551,36 +690,34 @@ func connectHTTP(s *serverState, logger *slog.Logger) error {
 		}
 	}
 
-	// Create streamable HTTP transport
 	transport := &mcp.StreamableClientTransport{
-		Endpoint: s.config.URL,
+		Endpoint: cfg.URL,
 		HTTPClient: &http.Client{
 			Transport: baseTransport,
 			Timeout:   30 * time.Second,
 		},
 	}
 
-	// Connect
-	session, err := s.client.Connect(s.ctx, transport, nil)
+	session, err := client.Connect(ctx, transport, nil)
 	if err != nil {
-		return fmt.Errorf("failed to connect via HTTP: %w", err)
+		return nil, fmt.Errorf("failed to connect via HTTP: %w", err)
 	}
 
-	s.session = session
-	return nil
+	return session, nil
 }
 
-// headerRoundTripper adds custom headers to HTTP requests
+// headerRoundTripper adds custom headers to HTTP requests without mutating the caller's request.
 type headerRoundTripper struct {
 	headers map[string]string
 	base    http.RoundTripper
 }
 
 func (h *headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	reqCopy := req.Clone(req.Context())
 	for key, value := range h.headers {
-		req.Header.Set(key, value)
+		reqCopy.Header.Set(key, value)
 	}
-	return h.base.RoundTrip(req)
+	return h.base.RoundTrip(reqCopy)
 }
 
 func sendEvent(eventCh chan<- Event, event Event, logger *slog.Logger) {

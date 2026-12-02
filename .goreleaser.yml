@@ -7,8 +7,6 @@ env:
 
 builds:
   - binary: mcplexor
-    tags:
-      - mcp_go_client_oauth
     ldflags:
       - -s -w -X github.com/arustagi101/mcplexor/internal/app.Version={{ .Version }}
     goos:

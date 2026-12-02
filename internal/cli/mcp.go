@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/arustagi101/mcplexor/internal/config"
@@ -19,20 +20,25 @@ const (
 	detailsTruncateTo = 32
 )
 
-// MCPCommand handles all mcp subcommands
+// MCPCommand handles all mcp subcommands.
 type MCPCommand struct {
 	configPath string
 }
 
-// NewMCPCommand creates a new MCP command handler
+// NewMCPCommand creates a new MCP command handler using the default config path.
 func NewMCPCommand() *MCPCommand {
 	homeDir, _ := os.UserHomeDir()
+	return NewMCPCommandWithPath(filepath.Join(homeDir, ".mcplexor", "config.json"))
+}
+
+// NewMCPCommandWithPath creates a new MCP command handler pointing at a specific config path.
+func NewMCPCommandWithPath(configPath string) *MCPCommand {
 	return &MCPCommand{
-		configPath: filepath.Join(homeDir, ".mcplexor", "config.json"),
+		configPath: configPath,
 	}
 }
 
-// Run executes the mcp subcommand
+// Run executes the mcp subcommand.
 func (c *MCPCommand) Run(args []string) error {
 	if len(args) == 0 {
 		return c.printUsage()
@@ -71,16 +77,16 @@ Commands:
 
 Add server examples:
   # GitHub - repos, issues, PRs, code search
-  mcplexor mcp add github -d "GitHub API for managing repositories, issues, pull requests, and code search" -- npx -y @modelcontextprotocol/server-github
+  mcplexor mcp add github -d "GitHub API integration for managing repositories, issues, pull requests, and code search" -- npx -y @modelcontextprotocol/server-github
 
   # PostgreSQL - database queries
-  mcplexor mcp add postgres -d "PostgreSQL database for running SQL queries and managing tables" -- npx -y @modelcontextprotocol/server-postgres
+  mcplexor mcp add postgres -d "PostgreSQL database integration for running SQL queries, inspecting schemas, and managing tables" -- npx -y @modelcontextprotocol/server-postgres
 
   # Slack - messaging and channels
-  mcplexor mcp add slack -d "Slack workspace for sending messages and searching conversations" -e SLACK_TOKEN=xoxb-xxx -- npx -y @anthropic/mcp-server-slack
+  mcplexor mcp add slack -d "Slack workspace integration for sending messages, managing channels, and searching conversations" -e SLACK_TOKEN=xoxb-xxx -- npx -y @anthropic/mcp-server-slack
 
   # Linear - project management (HTTP)
-  mcplexor mcp add linear -d "Linear for creating issues, managing sprints, and tracking projects" -t http https://mcp.linear.app
+  mcplexor mcp add linear -d "Official Linear integration for creating issues, managing sprints, and tracking team projects" -t http https://mcp.linear.app/mcp
 
 Remove server:
   mcplexor mcp remove github
@@ -91,11 +97,10 @@ Enable/Disable:
 	return nil
 }
 
-// add handles the "mcp add" subcommand
+// add handles the "mcp add" subcommand.
 func (c *MCPCommand) add(args []string) error {
-	// Name is always the first argument
 	if len(args) < 1 {
-		return fmt.Errorf("server name is required\n\nUsage: mcplexor mcp add <name> [options] -- <command> [args...]\n       mcplexor mcp add <name> -t http <url> [options]")
+		return fmt.Errorf("server name is required\n\nUsage: mcplexor mcp add <name> -d \"<description>\" [options] -- <command> [args...]\n       mcplexor mcp add <name> -d \"<description>\" -t http <url> [options]")
 	}
 
 	name := args[0]
@@ -118,7 +123,6 @@ func (c *MCPCommand) add(args []string) error {
 	cwd := fs.String("cwd", "", "Working directory for stdio servers")
 	disabled := fs.Bool("disabled", false, "Add server as disabled")
 
-	// Custom usage
 	fs.Usage = func() {
 		fmt.Println(`Usage: mcplexor mcp add <name> -d "<description>" [options] -- <command> [args...]
        mcplexor mcp add <name> -d "<description>" -t http <url> [options]
@@ -133,19 +137,19 @@ Options:
 
 Examples:
   # GitHub - repos, issues, PRs, code search
-  mcplexor mcp add github -d "GitHub API for managing repositories, issues, pull requests, and code search" -- npx -y @modelcontextprotocol/server-github
+  mcplexor mcp add github -d "GitHub API integration for managing repositories, issues, pull requests, and code search" -- npx -y @modelcontextprotocol/server-github
 
   # PostgreSQL - database queries
-  mcplexor mcp add postgres -d "PostgreSQL database for running SQL queries and managing tables" -e DATABASE_URL=postgres://localhost/mydb -- npx -y @modelcontextprotocol/server-postgres
+  mcplexor mcp add postgres -d "PostgreSQL database integration for running SQL queries, inspecting schemas, and managing tables" -e DATABASE_URL=postgres://localhost/mydb -- npx -y @modelcontextprotocol/server-postgres
 
   # Slack - messaging and channels
-  mcplexor mcp add slack -d "Slack workspace for sending messages, managing channels, and searching conversations" -e SLACK_TOKEN=xoxb-xxx -- npx -y @anthropic/mcp-server-slack
+  mcplexor mcp add slack -d "Slack workspace integration for sending messages, managing channels, and searching conversations" -e SLACK_TOKEN=xoxb-xxx -- npx -y @anthropic/mcp-server-slack
 
   # HTTP server with auth
-  mcplexor mcp add linear -d "Linear project management for creating issues, managing sprints, and tracking projects" -t http https://mcp.linear.app --header "Authorization: Bearer token"`)
+  mcplexor mcp add linear -d "Official Linear integration for creating issues, managing sprints, and tracking team projects" -t http https://mcp.linear.app/mcp --header "Authorization: Bearer token"`)
 	}
 
-	// Find -- separator
+	// Find -- separator for stdio command args
 	dashIdx := -1
 	for i, arg := range args {
 		if arg == "--" {
@@ -162,8 +166,25 @@ Examples:
 		flagArgs = args
 	}
 
-	if err := fs.Parse(flagArgs); err != nil {
-		return err
+	// Parse flags flexibly so flags appearing after positional args (e.g. URL followed by --header) are honored
+	var remaining []string
+	parseArgs := flagArgs
+	for len(parseArgs) > 0 {
+		if err := fs.Parse(parseArgs); err != nil {
+			return err
+		}
+		rest := fs.Args()
+		if len(rest) == 0 {
+			break
+		}
+		remaining = append(remaining, rest[0])
+		parseArgs = rest[1:]
+	}
+
+	// Validate transport
+	normalizedTransport := strings.ToLower(strings.TrimSpace(*transport))
+	if normalizedTransport != "stdio" && normalizedTransport != "http" {
+		return fmt.Errorf("unsupported transport %q: must be 'stdio' or 'http'", *transport)
 	}
 
 	// Description is required and must be at least 80 characters
@@ -174,21 +195,17 @@ Examples:
 		return fmt.Errorf("description too short (%d chars). Minimum 80 characters required to properly describe the server's capabilities", len(*description))
 	}
 
-	remaining := fs.Args()
-
-	// For HTTP transport, URL is a positional arg
-	var url string
-	if *transport == "http" {
+	var serverURL string
+	if normalizedTransport == "http" {
 		if len(remaining) < 1 {
 			return fmt.Errorf("URL is required for HTTP transport")
 		}
-		url = remaining[0]
+		serverURL = remaining[0]
 	}
 
-	// For stdio, command is required after --
 	var command string
 	var commandArgs []string
-	if *transport == "stdio" {
+	if normalizedTransport == "stdio" {
 		if len(cmdArgs) == 0 {
 			return fmt.Errorf("command is required for stdio transport (use -- <command> [args...])")
 		}
@@ -196,25 +213,24 @@ Examples:
 		commandArgs = cmdArgs[1:]
 	}
 
-	// Build server config
 	serverCfg := &config.ServerConfig{
 		Description: *description,
 	}
 
-	if *transport == "http" {
-		serverCfg.URL = url
+	if normalizedTransport == "http" {
+		serverCfg.URL = serverURL
 		serverCfg.Transport = "http"
 
-		// Parse headers
 		if len(headers) > 0 {
-			serverCfg.Headers = make(map[string]string)
+			serverCfg.Headers = make(map[string]string, len(headers))
 			for _, h := range headers {
 				parts := strings.SplitN(h, ":", 2)
-				if len(parts) == 2 {
-					key := strings.TrimSpace(parts[0])
-					value := strings.TrimSpace(parts[1])
-					serverCfg.Headers[key] = value
+				if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" {
+					return fmt.Errorf("invalid header %q: expected format 'Key: Value'", h)
 				}
+				key := strings.TrimSpace(parts[0])
+				value := strings.TrimSpace(parts[1])
+				serverCfg.Headers[key] = value
 			}
 		}
 	} else {
@@ -225,37 +241,32 @@ Examples:
 		}
 	}
 
-	// Parse env vars
 	if len(envVars) > 0 {
-		serverCfg.Env = make(map[string]string)
+		serverCfg.Env = make(map[string]string, len(envVars))
 		for _, e := range envVars {
 			parts := strings.SplitN(e, "=", 2)
-			if len(parts) == 2 {
-				serverCfg.Env[parts[0]] = parts[1]
+			if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" {
+				return fmt.Errorf("invalid env var %q: expected format 'KEY=VALUE'", e)
 			}
+			serverCfg.Env[parts[0]] = parts[1]
 		}
 	}
 
-	// Set enabled status
 	if *disabled {
 		serverCfg.Enabled = config.BoolPtr(false)
 	}
 
-	// Load existing config
 	cfg, err := config.Load(c.configPath)
 	if err != nil {
 		cfg = config.Default()
 	}
 
-	// Check if server already exists
 	if _, exists := cfg.McpServers[name]; exists {
 		return fmt.Errorf("server '%s' already exists. Use 'mcplexor mcp remove %s' first", name, name)
 	}
 
-	// Add server
 	cfg.McpServers[name] = serverCfg
 
-	// Save config
 	if err := config.Save(c.configPath, cfg); err != nil {
 		return fmt.Errorf("failed to save config: %w", err)
 	}
@@ -264,7 +275,7 @@ Examples:
 	return nil
 }
 
-// remove handles the "mcp remove" subcommand
+// remove handles the "mcp remove" subcommand.
 func (c *MCPCommand) remove(args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("server name is required")
@@ -272,21 +283,17 @@ func (c *MCPCommand) remove(args []string) error {
 
 	name := args[0]
 
-	// Load config
 	cfg, err := config.Load(c.configPath)
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
 	}
 
-	// Check if server exists
 	if _, exists := cfg.McpServers[name]; !exists {
 		return fmt.Errorf("server '%s' not found", name)
 	}
 
-	// Remove server
 	delete(cfg.McpServers, name)
 
-	// Save config
 	if err := config.Save(c.configPath, cfg); err != nil {
 		return fmt.Errorf("failed to save config: %w", err)
 	}
@@ -295,9 +302,8 @@ func (c *MCPCommand) remove(args []string) error {
 	return nil
 }
 
-// list handles the "mcp list" subcommand
+// list handles the "mcp list" subcommand.
 func (c *MCPCommand) list() error {
-	// Load config
 	cfg, err := config.Load(c.configPath)
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
@@ -308,27 +314,33 @@ func (c *MCPCommand) list() error {
 		return nil
 	}
 
+	names := make([]string, 0, len(cfg.McpServers))
+	for name := range cfg.McpServers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
 	fmt.Printf("%-*s %-*s %-*s %s\n", tableNameWidth, "NAME", tableTypeWidth, "TYPE", tableEnabledWidth, "ENABLED", "DETAILS")
 	fmt.Println(strings.Repeat("-", tableNameWidth+tableTypeWidth+tableEnabledWidth+35))
 
-	for name, server := range cfg.McpServers {
-		serverType := string(server.GetType())
+	for _, name := range names {
+		srv := cfg.McpServers[name]
+		serverType := string(srv.GetType())
 		enabled := "yes"
-		if !server.IsEnabled() {
+		if !srv.IsEnabled() {
 			enabled = "no"
 		}
 
 		var details string
-		if server.GetType() == config.ServerTypeHTTP {
-			details = server.URL
+		if srv.GetType() == config.ServerTypeHTTP {
+			details = srv.URL
 		} else {
-			details = server.Command
-			if len(server.Args) > 0 {
-				details = server.Command + " " + strings.Join(server.Args, " ")
+			details = srv.Command
+			if len(srv.Args) > 0 {
+				details = srv.Command + " " + strings.Join(srv.Args, " ")
 			}
 		}
 
-		// Truncate details if too long
 		if len(details) > detailsMaxLength {
 			details = details[:detailsTruncateTo] + "..."
 		}
@@ -339,7 +351,7 @@ func (c *MCPCommand) list() error {
 	return nil
 }
 
-// enable handles the "mcp enable" subcommand
+// enable handles the "mcp enable" subcommand.
 func (c *MCPCommand) enable(args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("server name is required")
@@ -347,22 +359,20 @@ func (c *MCPCommand) enable(args []string) error {
 
 	name := args[0]
 
-	// Load config
 	cfg, err := config.Load(c.configPath)
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
 	}
 
-	// Check if server exists
-	server, exists := cfg.McpServers[name]
+	srv, exists := cfg.McpServers[name]
 	if !exists {
 		return fmt.Errorf("server '%s' not found", name)
 	}
 
-	// Enable server
-	server.Enabled = nil // nil means enabled (default)
+	// Clear both Enabled and Disabled so IsEnabled() returns true regardless of which field was set
+	srv.Enabled = nil
+	srv.Disabled = nil
 
-	// Save config
 	if err := config.Save(c.configPath, cfg); err != nil {
 		return fmt.Errorf("failed to save config: %w", err)
 	}
@@ -371,7 +381,7 @@ func (c *MCPCommand) enable(args []string) error {
 	return nil
 }
 
-// disable handles the "mcp disable" subcommand
+// disable handles the "mcp disable" subcommand.
 func (c *MCPCommand) disable(args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("server name is required")
@@ -379,22 +389,19 @@ func (c *MCPCommand) disable(args []string) error {
 
 	name := args[0]
 
-	// Load config
 	cfg, err := config.Load(c.configPath)
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
 	}
 
-	// Check if server exists
-	server, exists := cfg.McpServers[name]
+	srv, exists := cfg.McpServers[name]
 	if !exists {
 		return fmt.Errorf("server '%s' not found", name)
 	}
 
-	// Disable server
-	server.Enabled = config.BoolPtr(false)
+	srv.Enabled = config.BoolPtr(false)
+	srv.Disabled = nil
 
-	// Save config
 	if err := config.Save(c.configPath, cfg); err != nil {
 		return fmt.Errorf("failed to save config: %w", err)
 	}
@@ -403,7 +410,7 @@ func (c *MCPCommand) disable(args []string) error {
 	return nil
 }
 
-// arrayFlags is a custom flag type for repeated flags
+// arrayFlags is a custom flag type for repeated flags.
 type arrayFlags []string
 
 func (a *arrayFlags) String() string {
@@ -415,7 +422,7 @@ func (a *arrayFlags) Set(value string) error {
 	return nil
 }
 
-// GetJSON returns the config as formatted JSON (for debugging)
+// GetJSON returns the config as formatted JSON (for debugging).
 func (c *MCPCommand) GetJSON() error {
 	cfg, err := config.Load(c.configPath)
 	if err != nil {

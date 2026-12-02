@@ -1,5 +1,10 @@
 package config
 
+import (
+	"maps"
+	"slices"
+)
+
 // Config represents the complete application configuration
 // Follows Claude Code's MCP configuration format
 type Config struct {
@@ -144,6 +149,49 @@ func (c *Config) GetEnabledServers() map[string]*ServerConfig {
 		}
 	}
 	return enabled
+}
+
+// Clone returns a deep copy of the configuration, so consumers on other goroutines
+// (e.g. the server manager) never share maps or pointers with the mutable app config.
+func (c *Config) Clone() *Config {
+	out := Default()
+	if c == nil {
+		return out
+	}
+	for name, srv := range c.McpServers {
+		out.McpServers[name] = srv.Clone()
+	}
+	if c.Settings != nil {
+		settings := *c.Settings
+		if settings.Search != nil {
+			search := *settings.Search
+			if search.Ollama != nil {
+				ollama := *search.Ollama
+				search.Ollama = &ollama
+			}
+			settings.Search = &search
+		}
+		out.Settings = &settings
+	}
+	return out
+}
+
+// Clone returns a deep copy of the server configuration.
+func (s *ServerConfig) Clone() *ServerConfig {
+	if s == nil {
+		return nil
+	}
+	out := *s
+	out.Args = slices.Clone(s.Args)
+	out.Headers = maps.Clone(s.Headers)
+	out.Env = maps.Clone(s.Env)
+	if s.Enabled != nil {
+		out.Enabled = BoolPtr(*s.Enabled)
+	}
+	if s.Disabled != nil {
+		out.Disabled = BoolPtr(*s.Disabled)
+	}
+	return &out
 }
 
 // Helper to create a bool pointer

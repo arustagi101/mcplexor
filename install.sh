@@ -9,13 +9,14 @@ NC='\033[0m'
 
 REPO="arustagi101/mcplexor"
 BINARY_NAME="mcplexor"
-INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
+ORIG_DIR=$(pwd)
+USER_INSTALL_DIR="${INSTALL_DIR:-}"
 
 # Resolve version: use VERSION env var, or fetch latest from GitHub
 VERSION="${VERSION:-}"
 if [ -z "$VERSION" ]; then
     echo -e "${BLUE}Fetching latest version...${NC}"
-    VERSION=$(curl -sfL https://api.github.com/repos/$REPO/releases/latest \
+    VERSION=$(curl -sfL "https://api.github.com/repos/$REPO/releases/latest" \
         | grep '"tag_name"' \
         | sed -E 's/.*"tag_name": *"([^"]+)".*/\1/')
     if [ -z "$VERSION" ]; then
@@ -29,10 +30,10 @@ echo -e "${BLUE}Installing MCPlexor CLI ${VERSION}...${NC}"
 # Detect OS
 RAW_OS=$(uname -s)
 case "$RAW_OS" in
-    Darwin*)          OS="darwin" ;;
-    Linux*)           OS="linux"  ;;
+    Darwin*)              OS="darwin" ;;
+    Linux*)               OS="linux"  ;;
     MINGW*|MSYS*|CYGWIN*) OS="windows" ;;
-    *)                echo -e "${RED}Error: Unsupported OS: $RAW_OS${NC}"; exit 1 ;;
+    *)                    echo -e "${RED}Error: Unsupported OS: $RAW_OS${NC}"; exit 1 ;;
 esac
 
 # Detect architecture
@@ -51,19 +52,27 @@ fi
 
 echo "  Platform: ${OS}_${ARCH}"
 
-# Set archive extension and binary name based on OS
+# Set archive extension, binary name, and install directory based on OS (preserving user INSTALL_DIR)
 if [ "$OS" = "windows" ]; then
     EXT="zip"
     BINARY_NAME="mcplexor.exe"
-    # On Windows, default to user's local bin or current directory
-    if [ -d "$HOME/bin" ]; then
+    if [ -n "$USER_INSTALL_DIR" ]; then
+        INSTALL_DIR="$USER_INSTALL_DIR"
+    elif [ -d "$HOME/bin" ]; then
         INSTALL_DIR="$HOME/bin"
     else
-        INSTALL_DIR="."
+        INSTALL_DIR="$ORIG_DIR"
     fi
 else
     EXT="tar.gz"
+    INSTALL_DIR="${USER_INSTALL_DIR:-$HOME/.local/bin}"
 fi
+
+# Resolve relative INSTALL_DIR against the caller's original working directory before cd'ing into TMP_DIR
+case "$INSTALL_DIR" in
+    /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;;
+    *) INSTALL_DIR="$ORIG_DIR/$INSTALL_DIR" ;;
+esac
 
 TARGET="$INSTALL_DIR/$BINARY_NAME"
 
@@ -75,7 +84,7 @@ CHECKSUMS_URL="${RELEASE_BASE}/mcplexor_checksums.txt"
 
 # Temp directory (cleaned up on exit)
 TMP_DIR=$(mktemp -d)
-trap "rm -rf $TMP_DIR" EXIT
+trap 'rm -rf "$TMP_DIR"' EXIT
 
 # Download archive
 echo "  Downloading $ARCHIVE..."
@@ -92,9 +101,9 @@ if ! curl -sfL "$CHECKSUMS_URL" -o "$TMP_DIR/checksums.txt"; then
     exit 1
 fi
 
-# Verify checksum
+# Verify checksum (exact filename match)
 echo "  Verifying checksum..."
-EXPECTED=$(grep "$ARCHIVE" "$TMP_DIR/checksums.txt" | awk '{print $1}')
+EXPECTED=$(awk -v f="$ARCHIVE" '$2 == f {print $1}' "$TMP_DIR/checksums.txt")
 if [ -z "$EXPECTED" ]; then
     echo -e "${RED}Error: $ARCHIVE not found in checksums file${NC}"
     exit 1
@@ -131,22 +140,20 @@ else
 fi
 
 # Install binary
+mkdir -p "$INSTALL_DIR"
+mv "$TMP_DIR/$BINARY_NAME" "$TARGET"
+if [ "$OS" != "windows" ]; then
+    chmod +x "$TARGET"
+fi
+
+echo -e "${GREEN}Success! MCPlexor CLI ${VERSION} installed to $TARGET${NC}"
 if [ "$OS" = "windows" ]; then
-    # On Windows, just copy to install dir (no sudo)
-    mkdir -p "$INSTALL_DIR"
-    mv "$TMP_DIR/$BINARY_NAME" "$TARGET"
-    echo -e "${GREEN}Success! MCPlexor CLI ${VERSION} installed to $TARGET${NC}"
-    if [ "$INSTALL_DIR" = "." ]; then
+    if [ "$INSTALL_DIR" = "$ORIG_DIR" ]; then
         echo "Binary is in the current directory. Move it to a directory in your PATH."
     else
         echo "Make sure $INSTALL_DIR is in your PATH."
     fi
 else
-    mkdir -p "$INSTALL_DIR"
-    mv "$TMP_DIR/$BINARY_NAME" "$TARGET"
-    chmod +x "$TARGET"
-    echo -e "${GREEN}Success! MCPlexor CLI ${VERSION} installed to $TARGET${NC}"
-    # Check if INSTALL_DIR is in PATH
     case ":$PATH:" in
         *":$INSTALL_DIR:"*) ;;
         *)

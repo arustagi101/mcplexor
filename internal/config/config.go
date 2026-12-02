@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/arustagi101/mcplexor/internal/fsutil"
 )
 
 // Loader handles loading and saving configuration
@@ -52,27 +54,17 @@ func (l *FileLoader) Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
-// Save writes configuration to a JSON file
+// Save writes configuration atomically to a JSON file with restricted permissions (0600)
 func (l *FileLoader) Save(path string, cfg *Config) error {
-	path = ExpandPath(path)
-
-	// Ensure directory exists
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("failed to create config directory: %w", err)
-	}
-
-	// Marshal to JSON with indentation
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to marshal config: %w", err)
 	}
+	data = append(data, '\n')
 
-	// Write to file
-	if err := os.WriteFile(path, data, 0644); err != nil {
-		return fmt.Errorf("failed to write config file: %w", err)
+	if err := fsutil.WriteFileAtomic(ExpandPath(path), data, 0600); err != nil {
+		return fmt.Errorf("failed to save config: %w", err)
 	}
-
 	return nil
 }
 
