@@ -1,0 +1,43 @@
+version: 2
+
+project_name: mcplexor
+
+env:
+  - CGO_ENABLED=0
+
+builds:
+  - binary: mcplexor
+    tags:
+      - mcp_go_client_oauth
+    ldflags:
+      - -s -w -X github.com/arustagi101/mcplexor/internal/app.Version={{ .Version }}
+    goos:
+      - darwin
+      - linux
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ignore:
+      - goos: windows
+        goarch: arm64
+
+archives:
+  - name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+
+checksum:
+  name_template: "{{ .ProjectName }}_checksums.txt"
+  algorithm: sha256
+
+release:
+  github:
+    owner: arustagi101
+    name: mcplexor
+  draft: false
+  prerelease: auto

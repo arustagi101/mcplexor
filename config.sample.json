@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "~"
+      ],
+      "enabled": false,
+      "description": "Provides secure, read-only and write access to the local filesystem, allowing tools to list directories, read file contents, and perform file operations within allowed paths."
+    },
+    "linear": {
+      "url": "https://mcp.linear.app/mcp",
+      "transport": "http",
+      "enabled": false,
+      "description": "Official Linear integration for issue tracking, project management, and sprint planning. Allows creating issues, searching projects, and managing team workflows directly."
+    }
+  }
+}

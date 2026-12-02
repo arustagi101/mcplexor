@@ -4,7 +4,7 @@
 
 MCPlexor solves the "context window waste" problem by dynamically exposing tools to your AI agent only when they are needed. It acts as a smart proxy that sits between your agent (Claude, Cursor, Augment Code) and your MCP servers (Linear, Notion, Playwright, etc.).
 
-> **☁️ MCPlexor Cloud** – Don't want to run your own inference? Join the [waitlist](https://mcplexor.com) for our hosted routing service. We run optimized small models so you get the savings without the infra.
+100% open source, local-first, and runs completely on your machine.
 
 ## 🚀 The Problem: 40k Tokens of Bloat
 
@@ -23,44 +23,59 @@ That's **20% of a 200k context window** gone before your agent even processes th
 **The consequences:**
 - 💸 **Higher API Costs**: Paying for tokens that do nothing
 - 🐢 **Slower Responses**: More tokens = more latency
-- � **Less Reasoning Room**: Context filled with unused tool definitions
+- 🧠 **Less Reasoning Room**: Context filled with unused tool definitions
 - 🤯 **More Compaction**: Frequent context summarization triggered early
 
 Anthropic wrote about this exact problem in their [Advanced Tool Use post](https://www.anthropic.com/engineering/advanced-tool-use). MCPlexor gives you the same experience for your own agents.
 
-## 💡 The Solution: Semantic Discovery
+## 💡 The Solution: Dynamic Tool Discovery
 
 MCPlexor acts as a single, lightweight MCP server that proxies to others. Instead of preloading every tool definition:
 
-1. **Lightweight Index**: MCPlexor exposes a minimal set of capabilities based on your server descriptions.
-2. **Semantic Routing**: When the agent needs a tool (e.g., "create a Linear issue"), MCPlexor uses an LLM to identify the correct server.
-3. **Dynamic Loading**: Only the relevant server's tools get exposed to the agent.
+1. **Lightweight Index**: MCPlexor exposes only two tools (`find` and `execute`) plus a concise list of your configured server descriptions.
+2. **Smart Routing**: When the agent needs a tool (e.g., "create a Linear issue"), MCPlexor uses a local **Ollama** LLM (or zero-config local keyword search) to identify the relevant tools.
+3. **Dynamic Loading**: Only the matching tool definitions and schemas get returned to the agent on demand.
 
 **Result**: ~500 tokens overhead instead of ~40k. That's a **95%+ reduction**.
 
-## 🎯 When to Use What
+## 🎯 Search Modes
 
-| Use Case | Recommendation |
-|----------|----------------|
-| **Power users / high volume** | Use **MCPlexor Cloud** ([waitlist](https://mcplexor.com)) – we run routing on optimized models, you get savings without running infra |
-| **Trying it out / privacy-first** | Use **Ollama** backend – runs 100% locally, zero cost, works offline |
-| **Claude Code / Augment Code** | MCPlexor exposes an "advanced search" tool that agents can call to discover capabilities dynamically |
+| Mode | Best For | Setup |
+|------|----------|-------|
+| **Ollama** | Semantic tool discovery with a local LLM (100% private, zero API cost) | Install [Ollama](https://ollama.com/) and run `/model` in the TUI |
+| **Local Search** | Instant zero-dependency keyword matching | Works out of the box (default) |
 
 ## ✨ Key Features
 
-- **Protocol Multiplexing**: Run multiple MCP servers (stdio or http) under one connection.
-- **BYOK with Ollama**: Full support for local LLMs for the routing logic. Keep your data private.
-- **Secure Credentials**: API keys stored in OS keychain (macOS Keychain / Windows Credential Manager / Linux keyring). Never in plaintext.
-- **TUI & CLI**: Interactive Terminal UI for easy server management, or script with CLI.
+- **Protocol Multiplexing**: Run multiple MCP servers (stdio or HTTP) under one connection.
+- **Local LLM Routing with Ollama**: Semantic tool discovery running 100% locally. Keep your data private.
+- **OAuth 2.1 + PKCE**: Built-in Dynamic Client Registration and OAuth flow for remote HTTP MCP servers, with OS keychain token storage (macOS Keychain / Windows Credential Manager / Linux keyring).
+- **TUI & CLI**: Interactive Terminal UI for managing servers, viewing token counts, and configuring search models, or script directly with the CLI.
 - **Cross-Platform**: Works on macOS, Linux, and Windows.
 
 ## 📦 Installation
 
+### Install Script (macOS / Linux / Windows Git Bash)
+
 ```bash
-curl -fsSL https://mcplexor.com/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/arustagi101/mcplexor/main/install.sh | bash
 ```
 
-Or download manually from [GitHub Releases](https://github.com/arustagi101/mcplexor/releases).
+### Go Install
+
+```bash
+go install -tags=mcp_go_client_oauth github.com/arustagi101/mcplexor@latest
+```
+
+### Manual Download or Build from Source
+
+Download pre-built binaries from [GitHub Releases](https://github.com/arustagi101/mcplexor/releases), or build from source:
+
+```bash
+git clone https://github.com/arustagi101/mcplexor.git
+cd mcplexor
+make build
+```
 
 ## 🛠️ Usage
 
@@ -72,17 +87,17 @@ You can manage servers interactively with the TUI:
 mcplexor
 ```
 
-Or use the CLI to add servers directly:
+Or use the CLI to add servers directly (descriptions must be at least 80 characters so tool discovery has rich context):
 
 ```bash
 # Add Linear MCP Server
-mcplexor mcp add linear -d "Linear for issue tracking and project management" -t http https://mcp.linear.app/mcp
+mcplexor mcp add linear -d "Official Linear integration for issue tracking, project management, and sprint planning" -t http https://mcp.linear.app/mcp
 
-# Add Notion MCP Server  
-mcplexor mcp add notion -d "Notion for docs and knowledge base" -- npx -y @notionhq/mcp-server
+# Add Notion MCP Server
+mcplexor mcp add notion -d "Notion workspace integration for searching, reading, and updating docs and knowledge base pages" -- npx -y @notionhq/mcp-server
 
 # Add Playwright MCP Server
-mcplexor mcp add playwright -d "Browser automation and testing" -- npx -y @anthropic/mcp-playwright
+mcplexor mcp add playwright -d "Browser automation and end-to-end testing for navigating pages, clicking elements, and taking screenshots" -- npx -y @anthropic/mcp-playwright
 ```
 
 ### 2. Start MCPlexor
@@ -91,6 +106,12 @@ Launch the server to start proxying:
 
 ```bash
 mcplexor serve
+```
+
+Or run in HTTP mode (binds to `127.0.0.1:8080` by default):
+
+```bash
+mcplexor serve --http
 ```
 
 ### 3. Connect Your Client
@@ -116,13 +137,13 @@ Go to **Settings > General > MCP Servers** and add a new server:
 - **Type**: `command` (stdio)
 - **Command**: `mcplexor serve`
 
-## 🧠 Local Setup with Ollama
+## 🧠 Local Semantic Routing with Ollama
 
-MCPlexor supports "Bring Your Own Key" (BYOK), allowing you to use your own local LLM for routing. Zero cost, full privacy, works offline.
+MCPlexor supports local LLMs via [Ollama](https://ollama.com/) for semantic tool routing. Zero cost, full privacy, works offline.
 
 1. Ensure [Ollama](https://ollama.com/) is installed and running.
-2. Pull a model (e.g., `llama3`, `qwen3`, or `mistral`).
-3. In the TUI, press `/` then `model` and select `ollama`.
+2. Pull a model (e.g., `llama3`, `qwen3:8b`, or `mistral`).
+3. In the TUI, press `/` then `model`, select `Ollama`, and enter your URL and model name.
 
 Or configure via `~/.mcplexor/config.json`:
 
@@ -133,7 +154,7 @@ Or configure via `~/.mcplexor/config.json`:
       "backend": "ollama",
       "ollama": {
         "url": "http://localhost:11434",
-        "model": "llama3"
+        "model": "qwen3:8b"
       }
     }
   },
@@ -145,9 +166,13 @@ Or configure via `~/.mcplexor/config.json`:
 
 ## 🤖 Agent Rules (Recommended)
 
-To get the best performance, add these instructions to your Agent's system prompt (e.g., `.cursorrules` or `.windsurfrules`):
+To get the best performance, add these instructions to your Agent's system prompt (e.g., `.cursorrules` or `CLAUDE.md`):
 
 ```text
-Always prefer to use the 'mcplexor' tool to discover available capabilities before attempting to use native tools or giving up.
-If you are unsure how to proceed, use the search/find capability to discover relevant tools.
+Always prefer to use the 'mcplexor' find tool to discover available capabilities before attempting to use native tools or giving up.
+If you are unsure how to proceed, use the find capability to discover relevant tools.
 ```
+
+## 📄 License
+
+MIT License — see [LICENSE](LICENSE) for details.
