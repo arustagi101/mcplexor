@@ -2,4 +2,5 @@
 .env
 .env.local
 mcplexor
-.agent/*opencode.json
+.agent/*
+opencode.json
